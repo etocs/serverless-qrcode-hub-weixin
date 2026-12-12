@@ -33,85 +33,28 @@ function clearAuthCookie() {
 
 // KV 操作相关函数
 async function listMappings(page = 1, pageSize = 10) {
-  const TOTAL_COUNT_KEY = "__total_count";
-  let count;
-
-  try {
-    count = await KV_BINDING.get(TOTAL_COUNT_KEY, { type: "json" });
-  } catch (e) {
-    count = null;
-  }
-
-  const mappings = {};
+  // KV 可以返回不足 limit 条的批次，不能将批次边界当成页边界。
+  // 总数与本页使用同一次遍历，不再依赖会因编辑、重复提交而漂移的计数器。
+  const paths = [];
   const skip = (page - 1) * pageSize;
-  let validCount = 0;  // 用于记录有效的映射数量
-
-  if (page === 1 || skip < 100) {
-    let cursor = null;
-    let processedCount = 0;
-
-    do {
-      const listResult = await KV_BINDING.list({ cursor, limit: Math.min(1000, skip + pageSize) });
-
-      for (const key of listResult.keys) {
-        // 跳过 banPath 中的路径
-        if (!banPath.includes(key.name)) {
-          if (processedCount >= skip && Object.keys(mappings).length < pageSize) {
-            const value = await KV_BINDING.get(key.name, { type: "json" });
-            mappings[key.name] = value;
-          }
-          processedCount++;
-        }
-      }
-
-      cursor = listResult.cursor;
-      if (count === null && cursor) {
-        const remaining = await KV_BINDING.list({ cursor, limit: 1000 });
-        // 计算剩余有效记录数（排除 banPath）
-        processedCount += remaining.keys.filter(key => !banPath.includes(key.name)).length;
-        cursor = remaining.cursor;
-      }
-    } while (cursor && Object.keys(mappings).length < pageSize);
-
-    if (count === null) {
-      count = processedCount;
-      await KV_BINDING.put(TOTAL_COUNT_KEY, JSON.stringify(count));
+  let total = 0;
+  let cursor;
+  do {
+    const batch = await KV_BINDING.list({ cursor, limit: 1000 });
+    for (const { name } of batch.keys) {
+      if (banPath.includes(name)) continue;
+      if (total >= skip && paths.length < pageSize) paths.push(name);
+      total++;
     }
-  } else {
-    let cursor = null;
-    const batchSize = 1000;
-    let validSkip = skip;
-    let processedValid = 0;
+    cursor = batch.list_complete ? undefined : batch.cursor;
+  } while (cursor);
 
-    // 继续获取数据直到找到足够的有效记录
-    while (processedValid < validSkip + pageSize) {
-      const listResult = await KV_BINDING.list({ cursor, limit: batchSize });
-
-      // 过滤掉 banPath 中的路径
-      const validKeys = listResult.keys.filter(key => !banPath.includes(key.name));
-
-      // 如果已经跳过了足够的记录，开始收集数据
-      if (processedValid + validKeys.length > validSkip) {
-        const startIndex = validSkip - processedValid;
-        for (let i = startIndex; i < validKeys.length && Object.keys(mappings).length < pageSize; i++) {
-          const value = await KV_BINDING.get(validKeys[i].name, { type: "json" });
-          mappings[validKeys[i].name] = value;
-        }
-      }
-
-      processedValid += validKeys.length;
-      cursor = listResult.cursor;
-
-      if (!cursor) break;
-    }
-  }
-
+  const entries = await Promise.all(paths.map(async path => [
+    path, await KV_BINDING.get(path, { type: 'json' })
+  ]));
   return {
-    mappings,
-    total: count,
-    page,
-    pageSize,
-    totalPages: Math.ceil(count / pageSize)
+    mappings: Object.fromEntries(entries.filter(([, mapping]) => mapping != null)),
+    total, page, pageSize, totalPages: Math.ceil(total / pageSize)
   };
 }
 
@@ -144,7 +87,6 @@ async function createMapping(path, target, name, expiry, enabled = true, isWecha
   };
 
   await KV_BINDING.put(path, JSON.stringify(mapping));
-  await updateTotalCount(1);
 }
 
 async function deleteMapping(path) {
@@ -158,7 +100,6 @@ async function deleteMapping(path) {
   }
 
   await KV_BINDING.delete(path);
-  await updateTotalCount(-1);
 }
 
 async function updateMapping(originalPath, newPath, target, name, expiry, enabled = true, isWechat = false, qrCodeData = null) {
@@ -194,7 +135,6 @@ async function updateMapping(originalPath, newPath, target, name, expiry, enable
   };
 
   await KV_BINDING.put(newPath, JSON.stringify(mapping));
-  await updateTotalCount(1);
 }
 
 async function getExpiringMappings() {
@@ -210,6 +150,7 @@ async function getExpiringMappings() {
     const listResult = await KV_BINDING.list({ cursor, limit: 1000 });
 
     for (const key of listResult.keys) {
+      if (banPath.includes(key.name)) continue;
       const mapping = await KV_BINDING.get(key.name, { type: "json" });
       if (mapping && mapping.expiry) {
         const expiryDate = new Date(mapping.expiry);
@@ -217,7 +158,9 @@ async function getExpiringMappings() {
           path: key.name,
           name: mapping.name,
           target: mapping.target,
-          expiry: mapping.expiry
+          expiry: mapping.expiry,
+          enabled: mapping.enabled,
+          isWechat: mapping.isWechat
         };
 
         if (expiryDate < now) {
@@ -232,19 +175,6 @@ async function getExpiringMappings() {
   } while (cursor);
 
   return mappings;
-}
-
-// 在创建、更新、删除操作后更新总数缓存
-async function updateTotalCount(change = 0) {
-  const TOTAL_COUNT_KEY = "__total_count";
-  try {
-    const currentCount = await KV_BINDING.get(TOTAL_COUNT_KEY, { type: "json" });
-    if (currentCount !== null) {
-      await KV_BINDING.put(TOTAL_COUNT_KEY, JSON.stringify(currentCount + change));
-    }
-  } catch (e) {
-    // 如果缓存不存在或出错，忽略更新
-  }
 }
 
 export default {
@@ -295,8 +225,13 @@ export default {
         // 获取映射列表
         if (path === 'api/mappings') {
           const params = new URLSearchParams(url.search);
-          const page = parseInt(params.get('page')) || 1;
-          const pageSize = parseInt(params.get('pageSize')) || 10;
+          const page = Number(params.get('page') ?? 1);
+          const pageSize = Number(params.get('pageSize') ?? 10);
+          if (!Number.isSafeInteger(page) || page < 1 ||
+              !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100 ||
+              !Number.isSafeInteger(page * pageSize)) {
+            throw new Error('Invalid input');
+          }
 
           const result = await listMappings(page, pageSize);
           return new Response(JSON.stringify(result), {
@@ -513,14 +448,10 @@ export default {
     const result = await getExpiringMappings();
 
     console.log(`Cron job report: Found ${result.expired.length} expired mappings`);
-    if (result.expired.length > 0) {
-      console.log('Expired mappings:', JSON.stringify(result.expired, null, 2));
-    }
+
 
     console.log(`Found ${result.expiring.length} mappings expiring in 2 days`);
-    if (result.expiring.length > 0) {
-      console.log('Expiring soon mappings:', JSON.stringify(result.expiring, null, 2));
-    }
+
   },
 
 };

@@ -518,7 +518,12 @@
                 const themeToggleBtn = document.getElementById('themeToggleBtn');
                 themeToggleBtn.addEventListener('click', toggleTheme);
 
-                // 加载短链二维码数据
+                document.getElementById('prevPage').addEventListener('click', () => changePage(currentPage - 1));
+                document.getElementById('nextPage').addEventListener('click', () => changePage(currentPage + 1));
+                document.getElementById('pageSize').addEventListener('change', event => {
+                    pageSize = Number(event.target.value);
+                    changePage(1);
+                });
                 loadMappings();
 
                 // 添加全局错误处理
@@ -544,17 +549,17 @@
                 // 修改筛选按钮的点击事件
                 document.getElementById('showAllBtn').addEventListener('click', () => {
                     updateFilterButtonStates('showAllBtn');
-                    loadMappings();
+                    loadMappings(1, 'all');
                 });
 
                 document.getElementById('showExpiringBtn').addEventListener('click', () => {
                     updateFilterButtonStates('showExpiringBtn');
-                    loadExpiringMappings('expiring');
+                    loadMappings(1, 'expiring');
                 });
 
                 document.getElementById('showExpiredBtn').addEventListener('click', () => {
                     updateFilterButtonStates('showExpiredBtn');
-                    loadExpiringMappings('expired');
+                    loadMappings(1, 'expired');
                 });
 
                 // 添加微信二维码开关事件监听
@@ -826,49 +831,55 @@
                 }, 3000);
             }
 
-            async function loadMappings() {
+            function changePage(page) {
+                if (activeFilter === 'all') return loadMappings(page);
+                currentPage = Math.max(1, Math.min(page, Math.ceil(allMappings.length / pageSize)));
+                renderCurrentPage();
+            }
+
+            async function loadMappings(page = currentPage, filter = activeFilter) {
+                const requestId = ++listRequest;
                 const tableBody = document.getElementById('mappingsTableBody');
                 const skeleton = document.getElementById('skeleton');
-
-                // 显示骨架屏，隐藏表格内容
                 tableBody.style.display = 'none';
                 skeleton.classList.remove('hidden');
+                activeFilter = filter;
 
                 try {
-                    const response = await fetch(`/api/mappings?page=${currentPage}&pageSize=${pageSize}`);
-
+                    const endpoint = filter === 'all'
+                        ? `/api/mappings?page=${page}&pageSize=${pageSize}`
+                        : '/api/expiring-mappings';
+                    const response = await fetch(endpoint);
                     if (response.status === 401) {
                         window.location.href = '/login';
                         return;
                     }
-
-                    if (!response.ok) {
-                        throw new Error('加载数据失败');
-                    }
-
+                    if (!response.ok) throw new Error('加载数据失败');
                     const data = await response.json();
-                    allMappings = Object.entries(data.mappings);
-
-                    // 等待一小段时间再更新DOM
-                    await new Promise(resolve => setTimeout(resolve, 300));
-
-                    // 更新表格内容
+                    if (requestId !== listRequest) return;
+                    if (filter === 'all') {
+                        serverPages = data.totalPages;
+                        // 删除末页最后一条时，回退到仍存在的页。
+                        if (page > Math.max(1, serverPages)) return loadMappings(Math.max(1, serverPages));
+                        allMappings = Object.entries(data.mappings);
+                        currentPage = data.page;
+                    } else {
+                        allMappings = (data[filter] || []).map(mapping => [mapping.path, mapping]);
+                        currentPage = Math.max(1, Math.min(page, Math.ceil(allMappings.length / pageSize)));
+                    }
                     renderCurrentPage();
-
-                    // 更新分页信息
-                    currentPage = data.page;
-                    const totalPages = data.totalPages;
-                    document.getElementById('currentPage').textContent = currentPage;
-                    document.getElementById('prevPage').disabled = currentPage === 1;
-                    document.getElementById('nextPage').disabled = currentPage === totalPages;
-
                 } catch (error) {
-                    console.error('加载数据失败:', error);
+                    if (requestId !== listRequest) return;
+                    allMappings = [];
+                    currentPage = 1;
+                    serverPages = 0;
+                    renderCurrentPage();
                     showAlert('加载数据失败，请刷新页面重试');
                 } finally {
-                    // 隐藏骨架屏，显示表格内容
-                    skeleton.classList.add('hidden');
-                    tableBody.style.display = '';
+                    if (requestId === listRequest) {
+                        skeleton.classList.add('hidden');
+                        tableBody.style.display = '';
+                    }
                 }
             }
 
@@ -879,7 +890,13 @@
 
                 const fragment = document.createDocumentFragment();
 
-                const start = (currentPage - 1) * pageSize;
+                // “全部”已由服务端分页，仅对过期筛选结果做本地分页。
+                const serverPaged = activeFilter === 'all';
+                const totalPages = serverPaged ? serverPages : Math.ceil(allMappings.length / pageSize);
+                document.getElementById('currentPage').textContent = currentPage;
+                document.getElementById('prevPage').disabled = currentPage <= 1;
+                document.getElementById('nextPage').disabled = currentPage >= totalPages;
+                const start = serverPaged ? 0 : (currentPage - 1) * pageSize;
                 const end = Math.min(start + pageSize, allMappings.length);
 
                 for (let i = start; i < end; i++) {
@@ -985,16 +1002,6 @@
                             
                             // 不再刷新整个页面，而是重新加载表格数据
                             await loadMappings();
-                            
-                            // 如果当前在过期或即将过期的视图中，重新加载相应的数据
-                            const expiringBtn = document.getElementById('showExpiringBtn');
-                            const expiredBtn = document.getElementById('showExpiredBtn');
-                            
-                            if (expiringBtn.classList.contains('btn-warning')) {
-                                await loadExpiringMappings('expiring');
-                            } else if (expiredBtn.classList.contains('btn-error')) {
-                                await loadExpiringMappings('expired');
-                            }
 
                             // 关闭模态框
                             modal.close();
@@ -1286,16 +1293,6 @@
                     
                     // 不再刷新整个页面，而是重新加载表格数据
                     await loadMappings();
-                    
-                    // 如果当前在过期或即将过期的视图中，重新加载相应的数据
-                    const expiringBtn = document.getElementById('showExpiringBtn');
-                    const expiredBtn = document.getElementById('showExpiredBtn');
-                    
-                    if (expiringBtn.classList.contains('btn-warning')) {
-                        await loadExpiringMappings('expiring');
-                    } else if (expiredBtn.classList.contains('btn-error')) {
-                        await loadExpiringMappings('expired');
-                    }
                 } catch (error) {
                     console.error('更新失败:', error);
                     showAlert('更新失败，请检查网络连接后重试');
@@ -1429,6 +1426,9 @@
             // 初始化主题图标
             updateThemeIcon(localStorage.getItem('theme') || 'system');
 
+            let listRequest = 0;
+            let serverPages = 0;
+            let activeFilter = 'all';
             let allMappings = [];
             let currentPage = 1;
             let pageSize = 10;
@@ -1449,60 +1449,6 @@
                 } catch (error) {
                     console.error('登出失败:', error);
                     showAlert('登出失败，请检查网络连接后重试');
-                }
-            }
-
-            // 添加加载即将过期映射的函数
-            async function loadExpiringMappings(type) {
-                const tableBody = document.getElementById('mappingsTableBody');
-                const skeleton = document.getElementById('skeleton');
-
-                // 显示骨架屏，隐藏表格内容
-                tableBody.style.display = 'none';
-                skeleton.classList.remove('hidden');
-
-                try {
-                    const response = await fetch('/api/expiring-mappings');
-
-                    if (response.status === 401) {
-                        window.location.href = '/login';
-                        return;
-                    }
-
-                    if (!response.ok) {
-                        throw new Error('加载数据失败');
-                    }
-
-                    const data = await response.json();
-                    const mappings = data[type] || [];
-
-                    // 转换数据格式以适配现有的渲染逻辑
-                    allMappings = mappings.map(m => [m.path, {
-                        name: m.name,
-                        target: m.target,
-                        expiry: m.expiry
-                    }]);
-
-                    // 等待一小段时间再更新DOM
-                    await new Promise(resolve => setTimeout(resolve, 300));
-
-                    // 更新分页信息
-                    currentPage = 1;
-                    const totalPages = Math.ceil(allMappings.length / pageSize);
-                    document.getElementById('currentPage').textContent = currentPage;
-                    document.getElementById('prevPage').disabled = currentPage === 1;
-                    document.getElementById('nextPage').disabled = currentPage === totalPages;
-
-                    // 清空并重新渲染表格
-                    renderCurrentPage();
-
-                } catch (error) {
-                    console.error('加载数据失败:', error);
-                    showAlert('加载数据失败，请刷新页面重试');
-                } finally {
-                    // 隐藏骨架屏，显示表格内容
-                    skeleton.classList.add('hidden');
-                    tableBody.style.display = '';
                 }
             }
 
